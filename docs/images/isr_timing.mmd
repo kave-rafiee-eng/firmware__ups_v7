@@ -1,0 +1,8 @@
+flowchart TB
+  A["TIM14_IRQ every 25 us: update CCR + unfolder GPIO"]
+  B["can be preempted by EXTI4_15 prio 0: GPIO-low kill path"]
+  C["SysTick 1 ms and USART TXE prio 3 run only when TIM14 is not in ISR"]
+  D["main 1 ms work only between ISRs: measure, line, SM, control, UART, IWDG"]
+  A --> B
+  A -.-> C
+  C --> D

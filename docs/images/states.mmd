@@ -1,0 +1,24 @@
+flowchart TB
+  START([sm_init]) --> INIT[ST_INIT]
+  INIT -->|"50 ms + mains"| LINE[ST_LINE]
+  INIT -->|"50 ms + 1CF allow + inputs OK"| SS[ST_SOFTSTART]
+  INIT -->|"50 ms otherwise"| STBY[ST_STANDBY]
+
+  LINE -->|"mains lost + allow + OK"| SS
+  LINE -->|"mains lost otherwise"| STBY
+  STBY -->|mains present| LINE
+  STBY -->|"1CF allow + inputs OK"| SS
+
+  SS -->|mains returns| LINE
+  SS -->|"1CF drops"| STBY
+  SS -->|"SPWM on and t >= 420 ms"| BK[ST_BACKUP]
+  SS -->|"protect_tick new fault"| FLT[ST_FAULT]
+
+  BK -->|mains returns| LINE
+  BK -->|"1CF drops"| STBY
+  BK -->|"protect_tick new fault"| FLT
+
+  FLT -->|mains present| LINE
+  FLT -->|"try_clear retry + 1CF + OK"| SS
+  FLT -->|"protect_is_latched"| LOCK[ST_LOCKOUT]
+  LOCK -->|mains present| LINE

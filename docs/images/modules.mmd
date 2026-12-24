@@ -1,0 +1,44 @@
+flowchart TB
+  subgraph ISRs
+    EXTI["EXTI4_15  prio 0"]
+    TIM14ISR["TIM14_IRQ  prio 1"]
+    USARTISR["USART1_IRQ  prio 3"]
+    SYSTICK["SysTick  prio 3"]
+  end
+
+  subgraph MAIN["1 ms loop in main"]
+    direction TB
+    MEAS[measure] --> LINE[line] --> SM[state_machine]
+    SM --> CTRL[control]
+    UART[uart_tx]
+    IWDG[IWDG kick]
+  end
+
+  subgraph PWR["Power stage"]
+    PP["pwm_pushpull\nTIM1+TIM3"]
+    SPWM["spwm  TIM14"]
+    UNF["unfolder  GPIO"]
+    RLY["io: relay / fan / POWER_EN"]
+  end
+
+  ADC[adc_dma] --> MEAS
+  EXTI --> PROT[protect]
+  PROT --> SPWM
+  PROT --> UNF
+  PROT --> PP
+  PROT --> RLY
+  TIM14ISR --> SPWM
+  SPWM --> UNF
+  SYSTICK --> MAIN
+  USARTISR --> UART
+  SM --> PP
+  SM --> SPWM
+  SM --> UNF
+  SM --> RLY
+  SM --> PROT
+  CTRL --> PP
+  CTRL --> SPWM
+  MEAS --> CTRL
+  MEAS --> PROT
+  MEAS --> SM
+  LINE --> SM
