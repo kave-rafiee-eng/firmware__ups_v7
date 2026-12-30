@@ -66,34 +66,45 @@ void control_tick_1ms(bool inverter_running) /* true while SOFTSTART or BACKUP s
     if (duty > (int32_t)PUSHPULL_DUTY_MAX_Q15) {
         duty = (int32_t)PUSHPULL_DUTY_MAX_Q15;
     }
+
+    /* Battery feed-forward: Vbus ~ Vin * duty, so raise duty as Vbat falls. */
+    if (duty > 0) {
+        uint32_t vbat = measure_vbat_mv(); /* battery voltage used to scale duty, mV */
+        if (vbat < VBAT_FF_MIN_MV) {
+            vbat = VBAT_FF_MIN_MV;
+        }
+        duty = (int32_t)(((uint32_t)duty * VBAT_NOM_MV) / vbat);
+        if (duty > (int32_t)PUSHPULL_DUTY_MAX_Q15) {
+            duty = (int32_t)PUSHPULL_DUTY_MAX_Q15;
+        }
+    }
     pwm_pp_set_duty_q15((uint16_t)duty);
 
-    /* SPWM amplitude: feed-forward Vnom/Vmeas, then current foldback. */
+    /* SPWM amplitude: feed-forward Vnom/Vmeas. Overcurrent is a trip in
+     * protect.c; this loop does not reduce amplitude with load current. */
     uint32_t vbus = measure_vbus_mv(); /* measured DC bus, millivolts */
     uint16_t amp  = 0;                 /* SPWM amplitude command, Q15 */
     if (vbus >= VBUS_FF_MIN_MV) {
         uint32_t ff_den = vbus; /* feed-forward divider, bus voltage in mV */
         uint32_t amp32 = ((uint32_t)SPWM_DUTY_MAX_Q15 * (uint32_t)(VBUS_FF_NOM_MV / 100u))
-                         / (ff_den / 100u); /* amplitude before current foldback, Q15 */
+                         / (ff_den / 100u); /* amplitude from bus feed-forward, Q15 */
         if (amp32 > SPWM_DUTY_MAX_Q15) {
             amp32 = SPWM_DUTY_MAX_Q15;
         }
         amp = (uint16_t)amp32;
     }
 
-    uint32_t iout = measure_iout_ma(); /* measured output current, milliamps */
-    if (iout >= IOUT_MAX_MA) {
-        amp = 0;
-    } else if (iout > IOUT_FOLDBACK_MA) {
-        uint32_t span    = IOUT_MAX_MA - IOUT_FOLDBACK_MA; /* foldback current range, mA */
-        uint32_t remain  = IOUT_MAX_MA - iout;            /* headroom left before cutoff, mA */
-        amp = (uint16_t)(((uint32_t)amp * remain) / span);
-    }
-
-    /* Hold SPWM at 0 until the bus is close to the (ramped) reference
-     * and at least halfway to the final setpoint. */
-    if ((s_vref_mv > 20000u && vbus + 20000u < s_vref_mv) ||
-        (vbus < (VBUS_REF_MV / 2u))) {
+    /* Soft-start: keep SPWM at 0 until the bus is close to the ramped
+     * reference. After Vref has reached 320 V the inverter is in run;
+     * a weak battery may leave Vbus 20-40 V low, and chopping amplitude
+     * on that lag made the sine incomplete. Then only cut if the bus
+     * has actually collapsed. */
+    if (s_vref_mv < VBUS_REF_MV) {
+        if ((s_vref_mv > 20000u && vbus + 20000u < s_vref_mv) ||
+            (vbus < (VBUS_REF_MV / 2u))) {
+            amp = 0;
+        }
+    } else if (vbus < (VBUS_REF_MV / 2u)) {
         amp = 0;
     }
 

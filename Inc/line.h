@@ -3,13 +3,13 @@
 
 #include <stdbool.h>
 
-/* Take the current raw mains reading as the starting state. */
+/* Start with mains considered absent until the first half-cycle pulse. */
 void line_init(void);
 
-/* 1 ms debounce of OPTO_FB. */
+/* 1 ms half-cycle OPTO_FB detect: pulse => present, timeout => lost. */
 void line_tick_1ms(void);
 
-/* Debounced: true if mains is considered present. */
+/* True if a half-cycle mains pulse was seen within LINE_LOSS_TIMEOUT_MS. */
 bool line_mains_present(void);
 
 #endif

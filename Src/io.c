@@ -56,7 +56,6 @@ void io_buzz(bool on) /* on: sound the buzzer (ignored while BUZZ_ENABLED is 0) 
     write_active(PIN_BUZZ_PORT, PIN_BUZZ_PIN, BUZZ_ACTIVE_HIGH, on);
 #else
     (void)on;
-    /* Keep the candidate pin low until the net is confirmed on the bench. */
     LL_GPIO_ResetOutputPin(PIN_BUZZ_PORT, PIN_BUZZ_PIN);
 #endif
 }
@@ -73,7 +72,7 @@ bool io_opto_fb_raw(void)
     return LL_GPIO_IsInputPinSet(PIN_OPTO_FB_PORT, PIN_OPTO_FB_PIN) != 0;
 }
 
-/* Raw 1CF pin, the external 24 V "allow inverter" input. */
+/* Raw 1CF pin, the board on/off switch (MCU pull-up, HIGH = run). */
 bool io_1cf_raw(void)
 {
     return LL_GPIO_IsInputPinSet(PIN_1CF_PORT, PIN_1CF_PIN) != 0;
@@ -85,12 +84,10 @@ bool io_err_current_raw(void)
     return LL_GPIO_IsInputPinSet(PIN_ERR_CURRENT_PORT, PIN_ERR_CURRENT_PIN) != 0;
 }
 
-/* True when 1CF allows the backup inverter to run. */
+/* True when 1CF is HIGH: the board is allowed to run. */
 bool io_inverter_allowed(void)
 {
-    bool high = io_1cf_raw(); /* raw 1CF pin: external 24 V "allow inverter" input */
-	
-	return true;
+    bool high = io_1cf_raw(); /* raw 1CF pin: board on/off switch */
 #if CF1_HIGH_ALLOWS_INVERTER
     return high;
 #else

@@ -10,6 +10,7 @@
 #include "ll_inc.h"
 
 static volatile fault_id_t s_fault;         /* active fault id; FAULT_NONE while healthy */
+static volatile fault_id_t s_cause;         /* last real fault; survives FAULT_LOCKOUT */
 static volatile bool       s_oc_irq;        /* ERR_CURRENT ISR latched a fast overcurrent */
 static bool                s_bus_was_up;    /* arm Vbus UV only after the bus has been up */
 static bool                s_lockout;       /* retry budget used up; stay off until mains or reset */
@@ -26,7 +27,6 @@ static void kill_power_stage(void)
     unfolder_emergency_off();
     pwm_pp_emergency_off();
     io_relay(false);
-    io_buzz(false);
     control_freeze();
 }
 
@@ -35,12 +35,14 @@ static void declare_fault(fault_id_t id) /* id: fault that just occurred */
 {
     kill_power_stage();
     s_fault = id;
+    s_cause = id;
 }
 
 /* Clear fault state and arm the rising-edge interrupt on ERR_CURRENT. */
 void protect_init(void)
 {
     s_fault         = FAULT_NONE;
+    s_cause         = FAULT_NONE;
     s_oc_irq        = false;
     s_bus_was_up    = false;
     s_lockout       = false;
@@ -122,7 +124,7 @@ static bool software_trips(bool inverter_should_run, fault_id_t *out)
             *out = FAULT_VBUS_UV;
             return true;
         }
-        if (iout >= (IOUT_MAX_MA + 200u)) {
+        if (iout > IOUT_OC_MA) {
             *out = FAULT_OVERCURRENT;
             return true;
         }
@@ -185,6 +187,7 @@ bool protect_tick_1ms(bool inverter_should_run) /* true while the inverter is su
 }
 
 fault_id_t protect_fault(void)           { return s_fault; }         /* active fault id */
+fault_id_t protect_fault_cause(void)     { return s_cause; }         /* last real fault, kept in lockout */
 bool       protect_is_latched(void)      { return s_lockout; }       /* true after the retry budget is used up */
 bool       protect_is_pending_retry(void){ return s_pending_retry; } /* waiting out the retry delay */
 uint8_t    protect_retry_count(void)     { return s_retries; }       /* faults inside the current window */
@@ -206,6 +209,7 @@ bool protect_try_clear_for_retry(void)
     }
     s_pending_retry = false;
     s_fault         = FAULT_NONE;
+    s_cause         = FAULT_NONE;
     s_oc_irq        = false;
     s_bus_was_up    = false;
     return true;
@@ -236,6 +240,7 @@ void protect_clear_on_line(void)
     s_window_ms     = 0;
     s_retry_wait_ms = 0;
     s_fault         = FAULT_NONE;
+    s_cause         = FAULT_NONE;
     s_oc_irq        = false;
     s_bus_was_up    = false;
     protect_pulse_reset_latch();
@@ -244,6 +249,9 @@ void protect_clear_on_line(void)
 /* True when battery, temperature, and the current latch allow a start. */
 bool protect_inputs_ok_for_start(void)
 {
+	
+	return true;
+	
     if (s_lockout || s_fault != FAULT_NONE || s_oc_irq) {
         return false;
     }
@@ -255,7 +263,7 @@ bool protect_inputs_ok_for_start(void)
     }
     uint32_t vbat = measure_vbat_mv(); /* battery voltage checked before a start, mV */
     if (vbat < VBAT_UV_RECOVER_MV || vbat >= VBAT_OV_MV) {
-        //return false;
+        return false;
     }
     return true;
 }

@@ -114,7 +114,9 @@
 
 /* POWER_EN — PB1 (package pin 15).
  * ASSUMPTION: active-HIGH enables the converters / Q9 / MT3608 path.
- * In LINE mode this pin is KEPT ASSERTED so the MCU rail does not collapse.
+ * Held asserted while 1CF is HIGH and the 3-minute run timer has not expired.
+ * Released (board off) when 1CF goes LOW or the run timer expires.
+ * HardFault / NMI still leave POWER_EN asserted so IWDG can reset the MCU.
  * Confirm EN1/EN2 vs POWER_EN on the PowerLowVoltage sheet before relying on it.
  */
 #define PIN_POWER_EN_PORT       GPIOB
@@ -127,22 +129,30 @@
 #define LED_ACTIVE_HIGH         1
 
 /* OPTO_FB — mains-present feedback from the line optocoupler.
- * ASSUMPTION (from typical PC817 wiring + 10k/100n): HIGH => mains present.
- * The RC may leave a 100 Hz ripple; debounce is mandatory. Invert if wrong.
+ * The opto is driven from one half-cycle of the mains, so while mains is
+ * present OPTO_FB is a 50 Hz pulse train (active a few ms, idle ~10–18 ms).
+ * ASSUMPTION: HIGH during that half-cycle. Invert if the bench disagrees.
  */
 #define PIN_OPTO_FB_PORT        GPIOA
 #define PIN_OPTO_FB_PIN         LL_GPIO_PIN_10
 #define OPTO_FB_HIGH_MEANS_MAINS    1
 
-/* 1CF — 24 V input, externally driven, R13=1k, Z1=3.3V clamp, R14=10k to GND.
- * No MCU pull-up. HIGH when 24 V is present.
- * Semantics (chosen from the schematic, confirm on the bench):
- *   HIGH = allow inverter / backup when mains is lost.
- *   LOW  = inhibit inverter even if mains is lost (STANDBY).
+/* 1CF — PA11, board on/off switch. MCU internal pull-up enabled.
+ * HIGH = board runs (POWER_EN held on).
+ * LOW  = MCU releases POWER_EN so the board turns off.
+ * Schematic originally: 24 V input, R13=1k, Z1=3.3V clamp, R14=10k to GND.
+ * If R14 is still fitted, the 10k pull-down wins over the MCU pull-up.
  */
 #define PIN_1CF_PORT            GPIOA
 #define PIN_1CF_PIN             LL_GPIO_PIN_11
 #define CF1_HIGH_ALLOWS_INVERTER    1
+#define CF1_DEBOUNCE_MS         30u     /* switch debounce */
+
+/* Normal-run timer: after this the MCU releases POWER_EN and the board turns off.
+ * Warning beeps start BOARD_RUN_WARN_MS before the timeout.
+ */
+#define BOARD_RUN_TIMEOUT_MS    180000u /* 3 minutes */
+#define BOARD_RUN_WARN_MS       20000u  /* beep during the last 20 s */
 
 /* RLY_C — transfer relay. Kaveh: active HIGH. */
 #define PIN_RLY_C_PORT          GPIOA
@@ -176,12 +186,24 @@
 #define RESET_C_ERR_ACTIVE_HIGH 1
 
 /* Buzzer: net BUZZ on PA6 (package pin 12), via R12 and T2.
- * Hold the pin low unless you explicitly want a beep (io_buzz).
+ * Short chirps only.
+ * Battery voltage: two chirps, then a long pause. Silent in LINE.
+ * Short circuit / overcurrent: three quicker chirps, then a pause.
+ * Run-timeout warning: two chirps, then a short pause, including LINE.
  */
-#define BUZZ_ENABLED            0
+#define BUZZ_ENABLED            1
 #define PIN_BUZZ_PORT           GPIOA
 #define PIN_BUZZ_PIN            LL_GPIO_PIN_6
 #define BUZZ_ACTIVE_HIGH        1
+#define BUZZ_CHIRP_MS           50u     /* battery chirp on-time */
+#define BUZZ_GAP_MS             80u     /* gap between battery chirps */
+#define BUZZ_PAUSE_BAT_MS       2500u   /* silence after the battery pair */
+#define BUZZ_OC_CHIRP_MS        40u     /* short-circuit chirp on-time */
+#define BUZZ_OC_GAP_MS          50u     /* gap between short-circuit chirps */
+#define BUZZ_PAUSE_OC_MS        1800u   /* silence after the OC triple */
+#define BUZZ_TO_CHIRP_MS        60u     /* timeout-warning chirp on-time */
+#define BUZZ_TO_GAP_MS          80u     /* gap between the two timeout chirps */
+#define BUZZ_PAUSE_TO_MS        400u    /* silence after the timeout pair */
 
 /* -------------------------------------------------------------------------- */
 /* Push-pull PWM  (TIM1 + TIM3, 25 kHz per phase, 180 deg, software dead-time)*/
@@ -205,7 +227,7 @@
 #define MAINS_FREQ_HZ           50u
 #define SPWM_SAMPLES_PER_CYCLE  (SPWM_FREQ_HZ / MAINS_FREQ_HZ)     /* 800   */
 #define SPWM_DUTY_MAX_Q15       31129u  /* ~0.95, leaves headroom           */
-/* Amplitude is further scaled by Vbus feed-forward and current foldback.   */
+/* Amplitude is further scaled by Vbus feed-forward.                       */
 
 /* Unfolder both-off window around each LUT zero-crossing, in samples.
  * 12 samples * 25 us = 300 us. Covers PC817 delay (~20-50 us) plus IR2104.
@@ -261,18 +283,23 @@
 #define VBUS_KI_Q8              8
 #define VBUS_INTEGRAL_MAX_Q15   ((int32_t)PUSHPULL_DUTY_MAX_Q15 * 256)
 
-/* Current foldback: start reducing SPWM amplitude above this, cut at max.  */
-#define IOUT_FOLDBACK_MA        1400u
-#define IOUT_MAX_MA             1800u   /* ~300 W / 220 V * margin         */
+/* Software overcurrent: filtered Iout above this cuts the inverter and
+ * raises FAULT_OVERCURRENT. Amplitude is not reduced before the trip. */
+#define IOUT_OC_MA              2300u   /* 1.6 A                           */
 
 /* Nominal Vbus used for SPWM amplitude feed-forward (Vnom / Vmeas).        */
 #define VBUS_FF_NOM_MV          320000u
 #define VBUS_FF_MIN_MV          200000u /* clamp the divider               */
 
 /* Battery limits (12 V lead-acid). */
-#define VBAT_UV_MV              10500u
+#define VBAT_UV_MV              8500u
 #define VBAT_UV_RECOVER_MV      11500u
 #define VBAT_OV_MV              15000u
+/* Push-pull duty feed-forward: scale PI duty by VBAT_NOM / Vbat.
+ * At 11 V the same duty makes less bus voltage than at 12 V, so the
+ * loop would otherwise sit at the 0.47 cap with Vbus well below 320 V. */
+#define VBAT_NOM_MV             12000u
+#define VBAT_FF_MIN_MV          8000u  /* clamp; never divide by a dead reading */
 
 /* Vbus over-voltage hardware is independent; firmware also trips. */
 #define VBUS_OV_MV              360000u
@@ -289,15 +316,16 @@
 /* -------------------------------------------------------------------------- */
 /* Line / state machine                                                       */
 /* -------------------------------------------------------------------------- */
-#define LINE_DEBOUNCE_MS        30u     /* OPTO_FB must be stable this long */
+#define LINE_LOSS_TIMEOUT_MS    30u     /* no half-cycle pulse this long => mains lost */
 #define LINE_TRANSFER_DELAY_MS  20u     /* extra delay before asserting RLY */
 
 /* In LINE (mains present) the MCU holds every power-stage output off/safe
- * and only monitors OPTO_FB / 1CF / battery / NTC. POWER_EN stays ON.
+ * and only monitors OPTO_FB / 1CF / battery / NTC. POWER_EN stays ON
+ * while 1CF is HIGH and the 3-minute run timer has not expired.
  */
 
 /* UART telemetry period */
-#define TELEMETRY_PERIOD_MS     200u
+#define TELEMETRY_PERIOD_MS     1000u
 
 /* LED patterns (1 ms tick) */
 #define LED_LINE_PERIOD_MS      1000u   /* slow blink                      */

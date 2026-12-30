@@ -11,7 +11,8 @@ typedef enum {
     ST_SOFTSTART,   /* bus coming up, relay still off */
     ST_BACKUP,      /* inverter running, relay on */
     ST_FAULT,       /* outputs safe, maybe waiting to retry */
-    ST_LOCKOUT      /* retries exhausted; stay safe until reset */
+    ST_LOCKOUT,     /* retries exhausted; stay safe until reset */
+    ST_OFF          /* 1CF low or 3-minute timeout: POWER_EN released */
 } ups_state_t;
 
 /* Start in ST_INIT with the power stage off. */

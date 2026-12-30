@@ -25,6 +25,7 @@ void protect_on_err_current_isr(void);
 bool protect_tick_1ms(bool inverter_should_run);
 
 fault_id_t protect_fault(void);            /* active fault id */
+fault_id_t protect_fault_cause(void);      /* last real fault; kept across lockout */
 bool       protect_is_latched(void);       /* lockout: needs mains return or a reset */
 bool       protect_is_pending_retry(void); /* waiting out the retry delay */
 uint8_t    protect_retry_count(void);      /* faults inside the current window */

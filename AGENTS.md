@@ -41,7 +41,10 @@ goal; optocouplers only separate noisy or high-voltage sections).
 DK912 pinout on the schematic is known to be wrong; firmware does not
 control or “fix” the charger.
 
-**Mains detect:** line optocoupler → net `OPTO_FB`.
+**Mains detect:** line optocoupler → net `OPTO_FB`. The opto is driven
+from one half-cycle of the mains, so `OPTO_FB` is a 50 Hz pulse train
+while mains is present. Firmware treats a recent pulse as mains present
+and declares mains lost only after `LINE_LOSS_TIMEOUT_MS` with no pulse.
 
 **Current fault:** shunt / **LM311** (IC5) clocks a **74HC74** (IC4)
 latch. The latch disables the unfolder IR2104 `/SD` pins and raises
@@ -98,7 +101,7 @@ window (and again after an IWDG reset).
 | 17 | VDD | +3.3 | 3.3 V rail | PWR | — | — | |
 | 18 | PA8 | PWM_B | GateDrive: **HIN** of **EG2131** | O | TIM1_CH1 **AF2** | High = PWM on | GPIO **LOW** until `pwm_pp_start`; TIM1 needs **MOE** |
 | 19 | PA9 | LED | R16 = 470 Ω → LED1 | O | GPIO | Active HIGH | Status blink |
-| 20 | PA10 | OPTO_FB | Mains-present optocoupler (debounce in software) | I | GPIO, no pull | Assumed HIGH = mains present | Externally driven |
+| 20 | PA10 | OPTO_FB | Mains-present optocoupler, half-cycle 50 Hz pulses | I | GPIO, no pull | Assumed HIGH = mains half-cycle | Externally driven |
 | 21 | PA11 | 1CF | 24 V external input; R13 = 1 k, Z1 = 3.3 V clamp, R14 = 10 k, C10. No MCU pull-up | I | GPIO, no pull | Assumed HIGH = allow inverter | Externally driven |
 | 22 | PA12 | RLY_C | Transfer-relay command (REL1/REL2 path) | O | GPIO | **Active HIGH** (confirmed) | GPIO LOW (relay off) in LINE and all safe states |
 | 23 | PA13 | SWDIO | SWD / `prog1` header | I/O | SWD | — | **Do not reconfigure** |
@@ -156,9 +159,9 @@ firmware/
   Src/unfolder.c        50 Hz GPIO H-bridge
   Src/adc_dma.c         ADC + DMA
   Src/measure.c         Raw → mV / mA + IIR
-  Src/control.c         Vbus PI, soft-start, SPWM feed-forward, foldback
+  Src/control.c         Vbus PI, soft-start, SPWM feed-forward
   Src/protect.c         EXTI OC, software trips, latch pulse, retry/lockout
-  Src/line.c            OPTO_FB debounce
+  Src/line.c            OPTO_FB half-cycle pulse timeout
   Src/state_machine.c   States, LED, fan, relay timing
   Src/uart_tx.c         Telemetry
   Src/stm32f0xx_it.c    IRQ / NMI / HardFault
@@ -301,10 +304,12 @@ SPWM amplitude (only if `vbus >= VBUS_FF_MIN_MV` = 200 V):
 amp = SPWM_DUTY_MAX_Q15 * (VBUS_FF_NOM_MV/100) / (vbus/100)
 ```
 
-At 320 V this is the 0.95 cap. Linear current foldback from
-`IOUT_FOLDBACK_MA = 1400` to `IOUT_MAX_MA = 1800` (amp = 0 at 1800).
-Amp forced to 0 if the bus lags the ramped vref by >20 V, or if
-`vbus < VBUS_REF_MV/2`.
+At 320 V this is the 0.95 cap. Load current does not reduce amplitude.
+Amp forced to 0 only if `vbus < VBUS_REF_MV/2`. A sag of more than
+20 V below Vref (typical when the battery is near 11 V and the
+push-pull is at the duty cap) must not chop the sine; feed-forward
+keeps modulating from the measured bus. Software overcurrent is a
+trip in `protect.c` when filtered `iout > IOUT_OC_MA` (1600 mA).
 
 ### 6.6 SPWM / unfolder sync
 
@@ -323,7 +328,7 @@ then `declare_fault(FAULT_OVERCURRENT)`.
 **Software trips** (inverter running only), in code order: OT (`ntc <=
 800`), VBAT_OV (≥15.0 V), VBAT_UV (<10.5 V), VBUS_OV (≥360 V), VBUS_UV
 (after the bus has reached 280 V = `VBUS_UV_RUN_MV+30000`, then drop
-below 250 V), firmware OC (`iout >= 2000 mA`).
+below 250 V), firmware OC (`iout > 1600 mA`).
 
 **Retry:** three faults inside a 30 s window → `FAULT_LOCKOUT`. On a
 non-lockout fault the latch is pulsed immediately (200 µs on
@@ -351,10 +356,11 @@ All knobs live in `Inc/config.h`. Important groups:
 | `SPWM_DUTY_MAX_Q15` | 31129 | Keep below 1.0 for IR2104 bootstrap |
 | `UNFOLDER_DEADTIME_SAMPLES` | 12 | 300 µs at 40 kHz |
 | `VBUS_REF_MV`, `VBUS_KP_Q8`, `VBUS_KI_Q8` | 320000, 40, 8 | Bench-tune; integral scale is ×256 |
-| `IOUT_FOLDBACK_MA` / `IOUT_MAX_MA` | 1400 / 1800 | Wrong if C_FB gain ≠ 1 — fix `IOUT_NUM`/`DEN` first |
+| `IOUT_OC_MA` | 1600 | Software OC trip; wrong if C_FB gain ≠ 1 — fix `IOUT_NUM`/`DEN` first |
 | `VBAT_*`, `VBUS_OV_MV`, `VBUS_UV_RUN_MV` | 10.5 / 11.5 / 15 V; 360 V; 250 V | UV arm at 280 V in code |
 | `NTC_TRIP_ADC` / `NTC_RECOVER_ADC` | 800 / 1000 | B=3950 assumed; calibrate |
 | `PROTECT_RETRY_*`, `PROTECT_LATCH_RESET_US` | 3 / 30 s / 1500 ms / 200 µs | |
+| `LINE_LOSS_TIMEOUT_MS` | 30 | Half-cycle OPTO_FB: mains lost after this long with no pulse |
 | `POWER_EN_ACTIVE_HIGH`, `OPTO_FB_HIGH_MEANS_MAINS`, `CF1_HIGH_ALLOWS_INVERTER` | 1 | Assumptions; invert if the bench disagrees |
 | `RLY_C_ACTIVE_HIGH`, `RESET_C_ERR_ACTIVE_HIGH` | 1 | Confirmed |
 | `PWM_*_OUTPUT_POLARITY_INVERT` | 0 | Scope GA/GB before transformer power |
@@ -398,8 +404,8 @@ on the compiler command line), rebuild, and flash.
   amplifier, `IOUT_NUM` and all current limits are wrong.
 - **OPTO_FB** polarity and unfolder polarity must be confirmed on the
   bench (`OPTO_FB_HIGH_MEANS_MAINS`, `UNFOLDER_A_IS_POSITIVE`).
-- PI, NTC (B=3950 assumed), foldback and the 320 V target are starting
-  points — tune under load.
+- PI, NTC (B=3950 assumed), the 1.6 A software OC trip and the 320 V
+  target are starting points — tune under load.
 - Do not add mains-parallel / PLL behaviour without adding AC
   voltage/phase sensing hardware.
 - USART is TX-only; there is no free USART1_RX pin without a board change.
@@ -494,7 +500,7 @@ the target options).
    immediately; a ~200 µs pulse should appear on PB7.
 6. Only then connect the transformers, still current-limited, no load.
    `vbus` should climb toward 320000 mV without hitting 360 V. Then
-   add load and tune PI / foldback / NTC.
+   add load and tune PI / OC trip / NTC.
 
 Three faults in 30 s → `LOCKOUT` (LED solid). Mains returning to LINE,
 or NRST, clears it.

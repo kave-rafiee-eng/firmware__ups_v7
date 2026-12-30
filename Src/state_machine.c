@@ -9,11 +9,17 @@
 #include "unfolder.h"
 #include "measure.h"
 
-static ups_state_t s_state;          /* current UPS operating state */
-static uint32_t    s_state_ms;       /* milliseconds spent in the current state */
+ ups_state_t s_state;          /* current UPS operating state */
+ uint32_t    s_state_ms;       /* milliseconds spent in the current state */
 static uint16_t    s_led_div;        /* milliseconds counted toward the next LED toggle */
 static bool        s_fan_on;         /* fan output, latched by NTC hysteresis */
 static bool        s_ss_inverter_on; /* soft-start substage: SPWM and unfolder started */
+static uint16_t    s_buzz_ms;        /* milliseconds into the current chirp cycle */
+static uint8_t     s_buzz_kind;      /* 0=off, 1=battery, 2=short circuit, 3=timeout */
+static bool        s_cf_on;          /* debounced 1CF: true = board allowed to run */
+static uint8_t     s_cf_cnt;         /* milliseconds 1CF has disagreed with s_cf_on */
+static uint32_t    s_run_ms;         /* milliseconds the board has been running */
+static bool        s_timeout_off;    /* 3-minute auto-off; wait until 1CF is cycled */
 
 /* Switch to st and restart the time spent in that state. */
 static void enter(ups_state_t st) /* st: state being entered; timers restart */
@@ -75,6 +81,42 @@ static void go_fault(void)
     enter(protect_is_latched() ? ST_LOCKOUT : ST_FAULT);
 }
 
+/* Cut the power stage, then release POWER_EN so the board rail can collapse. */
+static void go_power_off(void)
+{
+    all_power_stage_off();
+    io_fan(false);
+    s_fan_on = false;
+    io_buzz(false);
+    io_led(false);
+    io_power_en(false);
+    enter(ST_OFF);
+}
+
+/* Debounce the 1CF on/off switch. A change must hold for CF1_DEBOUNCE_MS. */
+static void cf_debounce_tick(void)
+{
+    bool raw = io_inverter_allowed(); /* instantaneous 1CF level */
+    if (raw == s_cf_on) {
+        s_cf_cnt = 0;
+        return;
+    }
+    if (s_cf_cnt < 255u) {
+        s_cf_cnt++;
+    }
+    if (s_cf_cnt >= CF1_DEBOUNCE_MS) {
+        s_cf_on  = raw;
+        s_cf_cnt = 0;
+    }
+}
+
+/* True in the last BOARD_RUN_WARN_MS before the 3-minute auto-off. */
+static bool run_timeout_warning(void)
+{
+    return (s_state != ST_OFF) &&
+           (s_run_ms >= (BOARD_RUN_TIMEOUT_MS - BOARD_RUN_WARN_MS));
+}
+
 /* Blink the status LED at the rate of the current state. */
 static void led_tick(void)
 {
@@ -95,6 +137,102 @@ static void led_tick(void)
     }
 }
 
+/* True when the filtered battery voltage is outside the trip window. */
+static bool battery_voltage_bad(void)
+{
+    uint32_t vbat = measure_vbat_mv(); /* filtered battery voltage, mV */
+    return (vbat < VBAT_UV_MV) || (vbat >= VBAT_OV_MV);
+}
+
+/* Last real fault, even after lockout overwrites protect_fault(). */
+static fault_id_t alarm_fault(void)
+{
+    fault_id_t f = protect_fault(); /* current fault, or LOCKOUT */
+    if (f == FAULT_LOCKOUT) {
+        f = protect_fault_cause();
+    }
+    return f;
+}
+
+/* Chirps for timeout warning, battery voltage, and short circuit. */
+static void buzz_tick(void)
+{
+    uint8_t kind = 0; /* 0=off, 1=battery, 2=short circuit, 3=timeout */
+
+    if (s_state == ST_OFF) {
+        io_buzz(false);
+        s_buzz_ms   = 0;
+        s_buzz_kind = 0;
+        return;
+    }
+
+    if (run_timeout_warning()) {
+        kind = 3;
+    } else if (s_state != ST_LINE && s_state != ST_INIT) {
+        fault_id_t f = alarm_fault();
+        if (f == FAULT_OVERCURRENT) {
+            kind = 2;
+        } else if (f == FAULT_VBAT_UV || f == FAULT_VBAT_OV ||
+                   battery_voltage_bad()) {
+            kind = 1;
+        }
+    }
+
+    if (kind == 0u) {
+        io_buzz(false);
+        s_buzz_ms   = 0;
+        s_buzz_kind = 0;
+        return;
+    }
+
+    if (kind != s_buzz_kind) {
+        s_buzz_kind = kind;
+        s_buzz_ms   = 0;
+    }
+
+    bool on = false; /* buzzer drive for this millisecond */
+    if (kind == 1u) {
+        /* Battery: two short chirps, then a long pause. */
+        uint16_t second = (uint16_t)(BUZZ_CHIRP_MS + BUZZ_GAP_MS);
+        if (s_buzz_ms < BUZZ_CHIRP_MS ||
+            (s_buzz_ms >= second &&
+             s_buzz_ms < (uint16_t)(second + BUZZ_CHIRP_MS))) {
+            on = true;
+        }
+        s_buzz_ms++;
+        if (s_buzz_ms >= (uint16_t)(second + BUZZ_CHIRP_MS + BUZZ_PAUSE_BAT_MS)) {
+            s_buzz_ms = 0;
+        }
+    } else if (kind == 3u) {
+        /* Timeout warning: two chirps (beep beep), then a short pause. */
+        uint16_t second = (uint16_t)(BUZZ_TO_CHIRP_MS + BUZZ_TO_GAP_MS);
+        if (s_buzz_ms < BUZZ_TO_CHIRP_MS ||
+            (s_buzz_ms >= second &&
+             s_buzz_ms < (uint16_t)(second + BUZZ_TO_CHIRP_MS))) {
+            on = true;
+        }
+        s_buzz_ms++;
+        if (s_buzz_ms >= (uint16_t)(second + BUZZ_TO_CHIRP_MS + BUZZ_PAUSE_TO_MS)) {
+            s_buzz_ms = 0;
+        }
+    } else {
+        /* Short circuit: three quicker chirps, then a pause. */
+        uint16_t slot = (uint16_t)(BUZZ_OC_CHIRP_MS + BUZZ_OC_GAP_MS);
+        if (s_buzz_ms < BUZZ_OC_CHIRP_MS ||
+            (s_buzz_ms >= slot &&
+             s_buzz_ms < (uint16_t)(slot + BUZZ_OC_CHIRP_MS)) ||
+            (s_buzz_ms >= (uint16_t)(2u * slot) &&
+             s_buzz_ms < (uint16_t)(2u * slot + BUZZ_OC_CHIRP_MS))) {
+            on = true;
+        }
+        s_buzz_ms++;
+        if (s_buzz_ms >= (uint16_t)(2u * slot + BUZZ_OC_CHIRP_MS + BUZZ_PAUSE_OC_MS)) {
+            s_buzz_ms = 0;
+        }
+    }
+    io_buzz(on);
+}
+
 /* Turn the fan on and off from the NTC reading, with hysteresis. */
 static void fan_tick(void)
 {
@@ -112,6 +250,12 @@ void sm_init(void)
 {
     s_fan_on = false;
     s_led_div = 0;
+    s_buzz_ms = 0;
+    s_buzz_kind = 0;
+    s_cf_on = io_inverter_allowed();
+    s_cf_cnt = 0;
+    s_run_ms = 0;
+    s_timeout_off = false;
     io_power_en(true);
     all_power_stage_off();
     enter(ST_INIT);
@@ -120,20 +264,66 @@ void sm_init(void)
 /* One millisecond of the UPS state machine. */
 void sm_tick_1ms(void)
 {
+    cf_debounce_tick();
+
+    /* 1CF LOW: stop the inverter, then release POWER_EN so the board turns off. */
+    if (!s_cf_on) {
+        s_timeout_off = false;
+        s_run_ms = 0;
+        if (s_state != ST_OFF) {
+            go_power_off();
+        } else {
+            io_power_en(false);
+            io_buzz(false);
+        }
+        return;
+    }
+
+    /* Auto-off stays latched until 1CF is taken LOW and HIGH again. */
+    if (s_timeout_off) {
+        if (s_state != ST_OFF) {
+            go_power_off();
+        } else {
+            io_power_en(false);
+            io_buzz(false);
+        }
+        return;
+    }
+
+    /* 1CF came back HIGH after a power-off: hold the rail and start over. */
+    if (s_state == ST_OFF) {
+        io_power_en(true);
+        s_run_ms = 0;
+        s_led_div = 0;
+        all_power_stage_off();
+        enter(ST_INIT);
+    }
+
     s_state_ms++;
+    if (s_run_ms < 0xFFFFFFFFu) {
+        s_run_ms++;
+    }
+    if (s_run_ms >= BOARD_RUN_TIMEOUT_MS) {
+        s_timeout_off = true;
+        go_power_off();
+        return;
+    }
+
     led_tick();
     fan_tick();
 
     const bool mains = line_mains_present(); /* debounced mains-present flag */
-    const bool allow = io_inverter_allowed(); /* 1CF says the backup inverter may run */
+    const bool allow = s_cf_on; /* 1CF HIGH: board is on, inverter may run */
     const bool inverter_run = (s_state == ST_SOFTSTART || s_state == ST_BACKUP); /* protections that apply only while inverting */
 
     if (protect_tick_1ms(inverter_run)) {
         go_fault();
+        buzz_tick();
         return;
     }
     if (protect_is_latched() && s_state != ST_LOCKOUT && s_state != ST_LINE) {
         go_fault();
+        buzz_tick();
         return;
     }
 
@@ -184,13 +374,22 @@ void sm_tick_1ms(void)
         }
         control_tick_1ms(true);
 
-        /* Once Vbus is close to the reference, start SPWM + unfolder. */
-        if (!s_ss_inverter_on &&
-            measure_vbus_mv() >= (VBUS_REF_MV - 25000u) &&
-            s_state_ms >= 80u) {
-            unfolder_start();
-            spwm_start();
-            s_ss_inverter_on = true;
+        /* Start SPWM once the bus is near 320 V. If a weak battery cannot
+         * reach that after the soft-start window, still start once the bus
+         * is above the run UV threshold so the sine is not left off. */
+        if (!s_ss_inverter_on && s_state_ms >= 80u) {
+            uint32_t vbus_ss = measure_vbus_mv(); /* DC bus during soft-start, mV */
+            bool bus_ready = (vbus_ss >= (VBUS_REF_MV - 25000u)); /* normal: near 295 V */
+            if (!bus_ready &&
+                s_state_ms >= PUSHPULL_SOFTSTART_MS &&
+                vbus_ss >= VBUS_UV_RUN_MV) {
+                bus_ready = true;
+            }
+            if (bus_ready) {
+                unfolder_start();
+                spwm_start();
+                s_ss_inverter_on = true;
+            }
         }
         /* Then close the transfer relay after a short delay. */
         if (s_ss_inverter_on &&
@@ -232,10 +431,17 @@ void sm_tick_1ms(void)
         }
         break;
 
+    case ST_OFF:
+        /* Held off until 1CF is HIGH and the timeout latch is clear. */
+        io_power_en(false);
+        break;
+
     default:
         go_standby();
         break;
     }
+
+    buzz_tick();
 }
 
 /* Current UPS operating state. */
@@ -255,6 +461,7 @@ const char *sm_state_name(ups_state_t s) /* s: state to print on the telemetry l
     case ST_BACKUP:    return "BACKUP";
     case ST_FAULT:     return "FAULT";
     case ST_LOCKOUT:   return "LOCKOUT";
+    case ST_OFF:       return "OFF";
     default:           return "?";
     }
 }

@@ -89,6 +89,13 @@ static void pin_in_nopull(GPIO_TypeDef *port, uint32_t pin) /* port/pin: input, 
     LL_GPIO_SetPinMode(port, pin, LL_GPIO_MODE_INPUT);
 }
 
+/* Digital input with the MCU pull-up. Idle HIGH unless the board pulls LOW. */
+static void pin_in_pullup(GPIO_TypeDef *port, uint32_t pin) /* port/pin: input with pull-up */
+{
+    LL_GPIO_SetPinPull(port, pin, LL_GPIO_PULL_UP);
+    LL_GPIO_SetPinMode(port, pin, LL_GPIO_MODE_INPUT);
+}
+
 /* Safe GPIO setup while still on HSI, before the PLL is locked. */
 void bsp_gpio_init(void)
 {
@@ -129,9 +136,10 @@ void bsp_gpio_init(void)
     LL_GPIO_SetPinPull(PIN_POWER_EN_PORT, PIN_POWER_EN_PIN, LL_GPIO_PULL_NO);
     LL_GPIO_SetPinMode(PIN_POWER_EN_PORT, PIN_POWER_EN_PIN, LL_GPIO_MODE_OUTPUT);
 
-    /* Digital inputs, no pulls (all externally driven). */
+    /* Digital inputs. OPTO_FB and ERR_CURRENT are driven on the board.
+     * 1CF is the board on/off switch: MCU pull-up, idle HIGH. */
     pin_in_nopull(PIN_OPTO_FB_PORT, PIN_OPTO_FB_PIN);
-    pin_in_nopull(PIN_1CF_PORT,     PIN_1CF_PIN);
+    pin_in_pullup(PIN_1CF_PORT,     PIN_1CF_PIN);
     pin_in_nopull(PIN_ERR_CURRENT_PORT, PIN_ERR_CURRENT_PIN);
 
     /* UART TX is configured in uart_init(). */

@@ -17,19 +17,19 @@ void io_fan(bool on);
 void io_led(bool on);
 /* Flip the status LED. */
 void io_led_toggle(void);
-/* Sound the buzzer. Held off while BUZZ_ENABLED is 0. */
+/* Sound the buzzer. No-op (pin held low) while BUZZ_ENABLED is 0. */
 void io_buzz(bool on);
 /* Assert or release the 74HC74 latch clear. */
 void io_reset_c_err(bool assert);
 
 /* Raw mains-optocoupler pin, before debounce. */
 bool io_opto_fb_raw(void);
-/* Raw 1CF pin, the external "allow inverter" input. */
+/* Raw 1CF pin, the board on/off switch. */
 bool io_1cf_raw(void);
 /* Raw ERR_CURRENT pin. HIGH means the hardware latch is set. */
 bool io_err_current_raw(void);
 
-/* Convenience: true if the 1CF input currently allows inverter operation. */
+/* Convenience: true if 1CF is HIGH and the board is allowed to run. */
 bool io_inverter_allowed(void);
 /* Convenience: true if OPTO_FB currently indicates mains present (raw). */
 bool io_mains_raw(void);

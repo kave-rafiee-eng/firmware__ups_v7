@@ -13,7 +13,7 @@ void control_reset_and_softstart(void);
 /* Hold the loops frozen (duty already forced to 0 by the PWM modules). */
 void control_freeze(void);
 
-/* 1 ms tick: Vbus PI -> push-pull duty; feed-forward + foldback -> SPWM amp.
+/* 1 ms tick: Vbus PI -> push-pull duty; feed-forward -> SPWM amp.
  * Only has an effect while the inverter is running.
  */
 void control_tick_1ms(bool inverter_running);

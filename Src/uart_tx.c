@@ -155,7 +155,7 @@ static void emit_line(void)
     uart_write(" mains=");
     uart_write_u32(line_mains_present() ? 1u : 0u);
     uart_write(" cf=");
-    uart_write_u32(io_inverter_allowed() ? 1u : 0u);
+    uart_write_u32(io_1cf_raw() ? 1u : 0u);
     uart_write_crlf();
 }
 
